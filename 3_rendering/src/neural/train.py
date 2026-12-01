@@ -62,6 +62,13 @@ def main():
     callbacks = [
         ModelCheckpoint(
             dirpath=str(out_dir / "checkpoints"),
+            filename="best",
+            monitor="val/l1",
+            mode="min",
+            save_top_k=1,
+        ),
+        ModelCheckpoint(
+            dirpath=str(out_dir / "checkpoints"),
             filename="epoch_{epoch:04d}",
             every_n_epochs=t["save_every_n_epochs"],
             save_top_k=-1,
@@ -80,7 +87,6 @@ def main():
         log_every_n_steps=t["log_every_n_steps"],
         check_val_every_n_epoch=t["check_val_every_n_epoch"],
         deterministic="warn",
-        gradient_clip_val=t.get("gradient_clip_val"),
     )
     trainer.fit(model, datamodule=datamodule)
     print(

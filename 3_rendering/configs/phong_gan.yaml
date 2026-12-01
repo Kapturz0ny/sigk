@@ -24,6 +24,7 @@ train:
   batch_size: 64
   val_batch_size: 64
   lr: 5.0e-4
+  lr_min: 1.0e-5
   beta1: 0.5
   beta2: 0.9
   critic_iter: 1

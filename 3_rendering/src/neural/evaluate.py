@@ -29,19 +29,19 @@ def compute_ssim(img0, img1):
 
 
 def hausdorff_canny(a, b, low=50, high=150):
-    """Odwrotna odległość Hausdorffa na krawędziach Canny. a,b: HWC [0,1] float."""
+    """Obustronna (symetryczna) odległość Hausdorffa na krawędziach Canny. a,b: HWC [0,1] float."""
     import cv2
 
-    ga = (a.mean(axis=2) * 255).astype(np.uint8)
-    gb = (b.mean(axis=2) * 255).astype(np.uint8)
+    ga = cv2.cvtColor((a * 255).round().astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    gb = cv2.cvtColor((b * 255).round().astype(np.uint8), cv2.COLOR_RGB2GRAY)
     ea = cv2.Canny(ga, low, high) > 0
     eb = cv2.Canny(gb, low, high) > 0
     if not ea.any() and not eb.any():
         return 0.0
     if not ea.any() or not eb.any():
         return float(np.hypot(*ea.shape))
-    da = cv2.distanceTransform((~ea).astype(np.uint8), cv2.DIST_L2, 3)
-    db = cv2.distanceTransform((~eb).astype(np.uint8), cv2.DIST_L2, 3)
+    da = cv2.distanceTransform((~ea).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    db = cv2.distanceTransform((~eb).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
     return float(max(da[eb].max(), db[ea].max()))
 
 
@@ -56,7 +56,7 @@ class Flipscore:
         self.device = device
 
     def __call__(self, t0, t1):
-        """t*: B x 3 x H x W w [0,1]. Zwraca B (średnia FLIP po pikselach).""".
+        """t*: B x 3 x H x W w [0,1]. Zwraca B (średnia FLIP po pikselach)."""
         out = []
         for ref, dist in zip(
             t0.detach().cpu().permute(0, 2, 3, 1),
@@ -118,7 +118,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data_dir", default="../dataset")
     parser.add_argument(
-        "--checkpoint", default="../models/phong_gan/checkpoints/last.ckpt"
+        "--checkpoint", default="../models/phong_gan/checkpoints/best.ckpt"
     )
     parser.add_argument(
         "--config",
@@ -183,7 +183,7 @@ def main():
     real_t = torch.stack(real_t)
 
     for i in range(len(dataset)):
-        img = (fake_t[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+        img = (fake_t[i].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
         Image.fromarray(img).save(out_dir / "generated" / f"image_{i:05}.png")
 
     n = 10

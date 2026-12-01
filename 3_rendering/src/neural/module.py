@@ -1,8 +1,7 @@
-from pathlib import Path
+import math
 
 import torch
-from pytorch_lightning import Callback, LightningModule
-from torchvision.utils import make_grid, save_image
+from pytorch_lightning import LightningModule
 
 from .model import Discriminator, UNetGenerator, weights_init
 
@@ -28,6 +27,7 @@ class PhongGANModule(LightningModule):
         self.recon_masked = train_cfg.get("recon_masked", False)
         self.bg_weight = train_cfg.get("bg_weight", 1.0)
         self.base_lr = train_cfg["lr"]
+        self.lr_min = train_cfg.get("lr_min", 0.0)
         self.critic_burn_in_steps = train_cfg.get("critic_burn_in_steps", 0)
         self.lr_warmup_steps = train_cfg.get("lr_warmup_steps", 0)
 
@@ -50,7 +50,6 @@ class PhongGANModule(LightningModule):
         self.critic.apply(weights_init)
 
         self.automatic_optimization = False
-        self._fixed_z = None
         self.register_buffer("_train_steps", torch.zeros((), dtype=torch.long))
 
     # ------------------------------------------------------------------
@@ -61,15 +60,6 @@ class PhongGANModule(LightningModule):
         if self.z_mode == "zero":
             return torch.zeros(n, self.z_dim, device=device)
         return torch.randn(n, self.z_dim, device=device)
-
-    def get_fixed_z(self, n: int, device) -> torch.Tensor:
-        """Stały szum dla siatek próbek (te same wejścia między epokami)."""
-        if self._fixed_z is None or self._fixed_z.shape[0] != n:
-            if self.z_mode == "zero":
-                self._fixed_z = torch.zeros(n, self.z_dim)
-            else:
-                self._fixed_z = torch.randn(n, self.z_dim)
-        return self._fixed_z.to(device)
 
     def gradient_penalty(self, real, fake, params):
         batch = real.size(0)
@@ -121,10 +111,25 @@ class PhongGANModule(LightningModule):
         return l1, self.gradient_loss(fake, real, mask=mask)
 
     def _current_lr_scale(self) -> float:
-        """Liniowe rozgrzanie lr: 0 -> 1 w ciągu lr_warmup_steps kroków."""
-        if self.lr_warmup_steps <= 0:
+        """Liniowy warmup 0 -> 1, a następnie wygaszanie kosinusowe do lr_min / base_lr."""
+        step = int(self._train_steps)
+        if self.lr_warmup_steps > 0 and step <= self.lr_warmup_steps:
+            return float(step) / self.lr_warmup_steps
+        est = (
+            self.trainer.estimated_stepping_batches
+            if self._trainer is not None
+            else None
+        )
+        if not isinstance(est, (int, float)) or not math.isfinite(est) or est <= self.lr_warmup_steps:
             return 1.0
-        return min(1.0, float(self._train_steps) / self.lr_warmup_steps)
+        progress = min(
+            1.0,
+            max(0.0, (step - self.lr_warmup_steps) / (est - self.lr_warmup_steps)),
+        )
+        min_scale = self.lr_min / self.base_lr if self.base_lr > 0 else 0.0
+        return min_scale + 0.5 * (1.0 - min_scale) * (
+            1.0 + math.cos(math.pi * progress)
+        )
 
     def _apply_lr(self, optimizer):
         scale = self._current_lr_scale()
