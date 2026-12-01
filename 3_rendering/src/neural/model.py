@@ -1,10 +1,20 @@
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-SCREEN_X_IDX = 10
-SCREEN_Y_IDX = 11
-APPARENT_RADIUS_IDX = 12
+from common.scene_params import (
+    CAMERA_POSITION,
+    CAMERA_TARGET,
+    CAMERA_UP,
+    FOV,
+    NEAR,
+    POSITION_RANGE,
+    SPHERE_RADIUS,
+)
+
+TAN_HALF_FOV = math.tan(math.radians(FOV / 2.0))
 
 
 def weights_init(m: nn.Module):
@@ -23,47 +33,66 @@ class ParamEmbedding(nn.Module):
             nn.Linear(param_dim, hidden),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Linear(hidden, out),
-            nn.LeakyReLU(0.2, inplace=True),
         )
 
     def forward(self, params):
         return self.net(params)
 
 
-def scene_geometry(params: torch.Tensor, size: int):
-    """Mapa geometrii kuli z cech screen_x, screen_y, apparent_radius.
-
-    Zwraca (grid_x, grid_y, maska) o kształcie [B, size, size]:
-      - grid_x/grid_y w [-1, 1],
-      - maska ~1 wewnątrz rzutu kuli, ~0 poza nią (miękka krawędź 1.2 px).
-    """
-    b = params.shape[0]
-    device, dtype = params.device, params.dtype
-
-    sx = params[:, SCREEN_X_IDX]
-    sy = params[:, SCREEN_Y_IDX]
-    ar = params[:, APPARENT_RADIUS_IDX]
-
-    # środki pikseli: -1 + (i + 0.5) * 2 / size
+def _camera_rays(size: int, device=None, dtype=torch.float32):
+    """Prekomputuje siatkę współrzędnych [-1, 1] oraz znormalizowane promienie kamery."""
     coords = (torch.arange(size, device=device, dtype=dtype) + 0.5) / size * 2 - 1
     grid_y, grid_x = torch.meshgrid(coords, coords, indexing="ij")
 
-    # NDC -> piksele (środek obiektu); promień w pikselach z NDC
-    cx = (sx + 1.0) * 0.5 * size
-    cy = (sy + 1.0) * 0.5 * size
-    r = (ar + 1.0) * 0.25 * size
+    cam_pos = torch.tensor(CAMERA_POSITION, device=device, dtype=dtype)
+    cam_tgt = torch.tensor(CAMERA_TARGET, device=device, dtype=dtype)
+    cam_up = torch.tensor(CAMERA_UP, device=device, dtype=dtype)
 
-    px = (grid_x + 1.0) * 0.5 * size
-    py = (grid_y + 1.0) * 0.5 * size
-    dist = torch.sqrt(
-        (px[None] - cx[:, None, None]) ** 2 + (py[None] - cy[:, None, None]) ** 2
+    forward = F.normalize(cam_tgt - cam_pos, dim=0)
+    right = F.normalize(torch.linalg.cross(forward, cam_up), dim=0)
+    up = torch.linalg.cross(right, forward)
+
+    # W OpenGL NDC oś Y rośnie w górę, a w obrazie w dół (stąd -grid_y)
+    ray_dirs = (
+        forward[None, None, :]
+        + (grid_x[:, :, None] * TAN_HALF_FOV) * right[None, None, :]
+        + (-grid_y[:, :, None] * TAN_HALF_FOV) * up[None, None, :]
     )
+    ray_dirs = F.normalize(ray_dirs, dim=-1)
+    return grid_x, grid_y, ray_dirs, cam_pos
 
-    mask = torch.sigmoid((r[:, None, None] - dist) / 1.2)
-    # ar == -1 oznacza kulę za kamerą (sentryjnie) - maska musi być pusta
-    visible = (ar > -0.999)[:, None, None].to(dtype)
-    mask = mask * visible
 
+def _ray_sphere_mask(
+    params: torch.Tensor,
+    ray_dirs: torch.Tensor,
+    cam_pos: torch.Tensor,
+    size: int,
+) -> torch.Tensor:
+    """Dokładna perspektywiczna maska sylwetki kuli (przecięcie promieni kamery ze sferą)."""
+    obj = params[:, 0:3] * POSITION_RANGE  # [B, 3]
+    oc = (obj - cam_pos[None, :])[:, None, None, :]  # [B, 1, 1, 3]
+    t_closest = (oc * ray_dirs[None, :, :, :]).sum(dim=-1)  # [B, H, W]
+    oc2 = (oc**2).sum(dim=-1)
+    perp_dist = torch.sqrt((oc2 - t_closest**2).clamp_min(0.0))
+
+    pixel_world_size = (2.0 * TAN_HALF_FOV / size) * t_closest.clamp_min(NEAR)
+    signed_px = (SPHERE_RADIUS - perp_dist) / pixel_world_size
+    mask = torch.sigmoid(signed_px / 0.8) * (t_closest > NEAR).to(params.dtype)
+    return mask
+
+
+def scene_geometry(params: torch.Tensor, size: int):
+    """Dokładna mapa geometrii kuli (ray-sphere) z pozycji obiektu i stałej kamery.
+
+    Zwraca (grid_x, grid_y, maska) o kształcie [B, size, size]:
+      - grid_x/grid_y w [-1, 1],
+      - maska ~1 wewnątrz perspektywicznego rzutu kuli, ~0 poza nią (miękka krawędź 0.8 px).
+    """
+    b = params.shape[0]
+    grid_x, grid_y, ray_dirs, cam_pos = _camera_rays(
+        size, device=params.device, dtype=params.dtype
+    )
+    mask = _ray_sphere_mask(params, ray_dirs, cam_pos, size)
     gx = grid_x[None].expand(b, -1, -1)
     gy = grid_y[None].expand(b, -1, -1)
     return gx, gy, mask
@@ -126,9 +155,22 @@ class UNetGenerator(nn.Module):
         self.conv1 = DoubleConv(base * 2, base, groups)
         self.out = nn.Conv2d(base, 3, 1)
 
+        grid_x, grid_y, ray_dirs, cam_pos = _camera_rays(image_size)
+        self.register_buffer("_grid_x", grid_x, persistent=False)
+        self.register_buffer("_grid_y", grid_y, persistent=False)
+        self.register_buffer("_ray_dirs", ray_dirs, persistent=False)
+        self.register_buffer("_cam_pos", cam_pos, persistent=False)
+
     def forward(self, z, params):
         b, size = params.shape[0], self.image_size
-        gx, gy, mask = scene_geometry(params, size)
+        mask = _ray_sphere_mask(
+            params,
+            self._ray_dirs.to(dtype=params.dtype),
+            self._cam_pos.to(dtype=params.dtype),
+            size,
+        )
+        gx = self._grid_x.to(dtype=params.dtype)[None].expand(b, -1, -1)
+        gy = self._grid_y.to(dtype=params.dtype)[None].expand(b, -1, -1)
         pmap = params[:, :, None, None].expand(b, -1, size, size)
         if self.z_dim > 0:
             zmap = z[:, :, None, None].expand(b, -1, size, size)
@@ -183,5 +225,6 @@ class Discriminator(nn.Module):
         self.out = nn.Linear(fc_dim, 1)
 
     def forward(self, img, params):
-        h = self.classifier(self.features(img).flatten(1)) + self.embed(params)
-        return self.out(torch.relu(h))
+        feat = self.classifier(self.features(img).flatten(1))
+        cond = self.embed(params)
+        return self.out(feat) + (feat * cond).sum(dim=1, keepdim=True)
