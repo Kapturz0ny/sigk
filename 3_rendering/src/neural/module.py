@@ -85,16 +85,20 @@ class PhongGANModule(LightningModule):
         fake: torch.Tensor, real: torch.Tensor, mask: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Porównuje pochodne poziome i pionowe obrazu — karze za rozmyte krawędzie."""
-        dx_fake = fake[:, :, :, 1:] - fake[:, :, :, :-1]
-        dx_real = real[:, :, :, 1:] - real[:, :, :, :-1]
-        dy_fake = fake[:, :, 1:, :] - fake[:, :, :-1, :]
-        dy_real = real[:, :, 1:, :] - real[:, :, :-1, :]
+        dx_diff = (
+            (fake[:, :, :, 1:] - fake[:, :, :, :-1])
+            - (real[:, :, :, 1:] - real[:, :, :, :-1])
+        ).abs().mean(dim=1, keepdim=True)
+        dy_diff = (
+            (fake[:, :, 1:, :] - fake[:, :, :-1, :])
+            - (real[:, :, 1:, :] - real[:, :, :-1, :])
+        ).abs().mean(dim=1, keepdim=True)
         if mask is None:
-            return (dx_fake - dx_real).abs().mean() + (dy_fake - dy_real).abs().mean()
-        mdx = mask[:, :, :, 1:]
-        mdy = mask[:, :, 1:, :]
-        gx = ((dx_fake - dx_real).abs() * mdx).sum() / mdx.sum().clamp_min(1)
-        gy = ((dy_fake - dy_real).abs() * mdy).sum() / mdy.sum().clamp_min(1)
+            return dx_diff.mean() + dy_diff.mean()
+        mdx = torch.maximum(mask[:, :, :, 1:], mask[:, :, :, :-1])
+        mdy = torch.maximum(mask[:, :, 1:, :], mask[:, :, :-1, :])
+        gx = (dx_diff * mdx).sum() / mdx.sum().clamp_min(1)
+        gy = (dy_diff * mdy).sum() / mdy.sum().clamp_min(1)
         return gx + gy
 
     def reconstruction_terms(self, fake: torch.Tensor, real: torch.Tensor):
@@ -104,9 +108,15 @@ class PhongGANModule(LightningModule):
             l1 = ((fake - real).abs() * (1.0 + 9.0 * mask)).mean()
             return l1, self.gradient_loss(fake, real)
         mask = self.foreground_mask(real)
-        diff = (fake - real).abs()
-        fg = (diff * mask).sum() / mask.sum().clamp_min(1)
-        bg = (diff * (1 - mask)).sum() / (1 - mask).sum().clamp_min(1)
+        diff = (fake - real).abs().mean(dim=1, keepdim=True)
+        fg_area = mask.sum(dim=(1, 2, 3))
+        has_fg = fg_area > 0
+        if has_fg.any():
+            fg = ((diff * mask).sum(dim=(1, 2, 3))[has_fg] / fg_area[has_fg]).mean()
+        else:
+            fg = diff.new_zeros(())
+        bg_mask = 1.0 - mask
+        bg = (diff * bg_mask).sum() / bg_mask.sum().clamp_min(1)
         l1 = fg + self.bg_weight * bg
         return l1, self.gradient_loss(fake, real, mask=mask)
 
