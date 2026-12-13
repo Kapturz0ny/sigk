@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "4-compression"
+version = "0.1.0"
+description = "Neural mesh compression with a GNN edge scorer and a vertex refiner."
+requires-python = ">=3.13"
+dependencies = [
+    "fast-simplification>=0.1.7",
+    "huggingface-hub>=0.36.0",
+    "lightning>=2.6.6",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.4",
+    "pandas>=3.1.1",
+    "pyyaml>=6.0.3",
+    "rtree>=1.4.1",
+    "scipy>=1.16.3",
+    "tensorboard>=2.21.0",
+    "tqdm>=4.70.1",
+    "trimesh>=4.9.0",
+    "ruff>=0.17.4",
+    "torch>=2.14.1",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cuda" }]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
