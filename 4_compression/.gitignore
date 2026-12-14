@@ -2,6 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 .ruff_cache/
-data/
+/data/
 models/
 results/

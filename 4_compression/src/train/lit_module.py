@@ -124,20 +124,21 @@ class RefineNetLitModule(L.LightningModule):
         self,
         hidden: int = 64,
         layers: int = 4,
+        in_dim: int = 23,
         lr: float = 1e-3,
         weight_decay: float = 1e-4,
         max_epochs: int = 40,
         num_samples: int = 5000,
         knn_chunk: int = 2048,
         lambda_chamfer: float = 10.0,
-        lambda_normal: float = 0.05,
-        lambda_smooth: float = 0.5,
+        lambda_normal: float = 0.25,
+        lambda_smooth: float = 0.2,
         lambda_flip: float = 1.0,
-        lambda_crease: float = 1.0,
+        lambda_crease: float = 0.5,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
-        self.model = RefineNet(hidden=hidden, layers=layers)
+        self.model = RefineNet(hidden=hidden, layers=layers, in_dim=in_dim)
 
     def forward(self, X: torch.Tensor, E: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
         return self.model(X, E, radius)
@@ -172,15 +173,17 @@ class RefineNetLitModule(L.LightningModule):
         E = item["E"]
         smooth = (((displacement[E[:, 0]] - displacement[E[:, 1]]) / item["elen"]) ** 2).sum(1).mean()
 
-        def face_normals(vertices: torch.Tensor) -> torch.Tensor:
+        def face_normals_areas(vertices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             tri = vertices[item["F"]]
-            return TF.normalize(
-                torch.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=1),
-                dim=1,
-            )
+            cross = torch.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=1)
+            area = cross.norm(dim=1)
+            return cross / area.clamp(min=1e-12)[:, None], area
 
-        normals_new, normals_old = face_normals(V), face_normals(item["V"])
-        flip = TF.relu(0.8 - (normals_new * normals_old).sum(1)).mean()
+        normals_new, _ = face_normals_areas(V)
+        normals_old, area_old = face_normals_areas(item["V"])
+        weights = area_old / area_old.sum().clamp(min=1e-12)
+        cos_flip = (normals_new * normals_old).sum(1)
+        flip = TF.relu(0.95 - cos_flip).mean() + (weights * (1.0 - cos_flip)).sum()
 
         a, b = item["adj"][:, 0], item["adj"][:, 1]
         if len(a):
@@ -227,7 +230,7 @@ class RefineNetLitModule(L.LightningModule):
         displacement = self.model(item["X"], item["E"], item["radius"])
         return (item["V"] + displacement).cpu().numpy()
 
-    def finetune_vertices(self, item: dict[str, torch.Tensor], steps: int = 200, lr: float = 1e-4) -> np.ndarray:
+    def finetune_vertices(self, item: dict[str, torch.Tensor], steps: int = 200, lr: float = 5e-4) -> np.ndarray:
         """Test-time adaptation of a copy of RefineNet to a single mesh.
 
         Keeps the snapshot with the best guard score (Chamfer + normal error on the
@@ -262,7 +265,7 @@ class RefineNetLitModule(L.LightningModule):
         return best
 
 
-def make_edge_score_fn(module: EdgeNetLitModule, quantile: float = 0.4, penalty: float = 100.0):
+def make_edge_score_fn(module: EdgeNetLitModule, quantile: float = 0.25, penalty: float = 100.0):
     """Wraps EdgeNet into a numpy scorer; only the best QEM edges may be reordered."""
     device = next(module.parameters()).device
 

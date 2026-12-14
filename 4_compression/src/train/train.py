@@ -40,6 +40,7 @@ def _build_trainer(cfg: dict[str, Any], ckpt_dir: Path, monitor: str | None, arg
         "accelerator": "auto",
         "devices": 1,
         "precision": precision,
+        "accumulate_grad_batches": training.get("accumulate_grad_batches", 1),
         "gradient_clip_val": training.get("gradient_clip_val", 1.0),
         "callbacks": callbacks,
         "logger": CSVLogger(save_dir=str(ckpt_dir), name="logs"),

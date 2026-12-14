@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import re
 from pathlib import Path
 
 import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
+from tqdm import tqdm
 
 from src.mesh.geometry import roughness
+
+logger = logging.getLogger(__name__)
 
 
 def decimate_mesh(
@@ -75,6 +80,42 @@ def ply_size(mesh: trimesh.Trimesh) -> int:
     )
 
 
+def compute_normal_error(
+    mesh_orig: trimesh.Trimesh,
+    mesh_comp: trimesh.Trimesh,
+    num_samples: int = 10000,
+    points: np.ndarray | None = None,
+    normals: np.ndarray | None = None,
+    seed: int | None = None,
+) -> dict[str, float]:
+    if points is None or normals is None:
+        # Sample strictly inside faces (avoiding edges/vertices where face assignment is ambiguous)
+        sample_points, face_indices = trimesh.sample.sample_surface(mesh_orig, num_samples, seed=seed)
+        normals_orig = mesh_orig.face_normals[face_indices]
+    else:
+        sample_points = np.asarray(points)
+        normals_orig = np.asarray(normals)
+
+    # Find closest points on the compressed mesh
+    _, _, closest_faces = trimesh.proximity.closest_point(mesh_comp, sample_points)
+    normals_comp = mesh_comp.face_normals[closest_faces]
+
+    # Filter out zero-length normals
+    valid = (np.linalg.norm(normals_orig, axis=1) > 1e-6) & (np.linalg.norm(normals_comp, axis=1) > 1e-6)
+    normals_orig = normals_orig[valid]
+    normals_comp = normals_comp[valid]
+
+    dot_products = np.sum(normals_orig * normals_comp, axis=1)
+    dot_products = np.clip(dot_products, -1.0, 1.0)
+    angles_deg = np.degrees(np.arccos(dot_products))
+
+    return {
+        "mean_angle_deg": float(np.mean(angles_deg)),
+        "max_angle_deg": float(np.max(angles_deg)),
+        "rmse_angle_deg": float(np.sqrt(np.mean(angles_deg**2))),
+    }
+
+
 def metrics(
     orig: trimesh.Trimesh,
     comp: trimesh.Trimesh,
@@ -82,7 +123,7 @@ def metrics(
     normals: np.ndarray | None = None,
     samples: int = 20000,
 ) -> dict[str, float | int]:
-    """Compression ratio, symmetric Chamfer, angular RMSE, and roughness.
+    """Compression ratio, symmetric Chamfer, normal errors, and roughness.
 
     When ``points``/``normals`` are given they are used for the original-to-result
     error, so the reported numbers match the guard that accepts vertex updates.
@@ -91,42 +132,128 @@ def metrics(
     pb = sample_with_normals(comp, samples, seed=2)[0]
     chamfer = np.mean(cKDTree(pb).query(pa)[0] ** 2) + np.mean(cKDTree(pa).query(pb)[0] ** 2)
 
-    if points is None:
-        sample_points, faces = trimesh.sample.sample_surface(orig, 10000, seed=3)
-        n_orig = orig.face_normals[faces]
-    else:
-        sample_points, n_orig = np.asarray(points), np.asarray(normals)
-    _, _, closest = trimesh.proximity.closest_point(comp, sample_points)
-    n_comp = comp.face_normals[closest]
-    valid = (np.linalg.norm(n_orig, axis=1) > 1e-6) & (np.linalg.norm(n_comp, axis=1) > 1e-6)
-    dots = np.clip(np.sum(n_orig[valid] * n_comp[valid], axis=1), -1.0, 1.0)
-    rmse = np.sqrt(np.mean(np.degrees(np.arccos(dots)) ** 2))
+    normal_err = compute_normal_error(orig, comp, num_samples=10000, points=points, normals=normals, seed=3)
 
     return {
         "vertices": len(comp.vertices),
         "faces": len(comp.faces),
         "ratio": ply_size(orig) / ply_size(comp),
         "chamfer": float(chamfer),
-        "normal_rmse_deg": float(rmse),
+        "normal_mean_deg": normal_err["mean_angle_deg"],
+        "normal_max_deg": normal_err["max_angle_deg"],
+        "normal_rmse_deg": normal_err["rmse_angle_deg"],
         "roughness_deg": roughness(np.asarray(comp.vertices), np.asarray(comp.faces)),
     }
 
 
+def _mesh_sort_key(path: Path) -> tuple[int, str]:
+    """Extracts the trailing numeric ID from a mesh filename (e.g. chair_0984 -> 984)."""
+    matches = re.findall(r"\d+", path.stem)
+    return (int(matches[-1]) if matches else -1, path.name)
+
+
+def _load_and_clean(path: Path) -> trimesh.Trimesh:
+    """Loads a mesh and applies the same cleanup steps as ``decimate_mesh``."""
+    mesh = trimesh.load(path, force="mesh")
+    mesh.merge_vertices()
+    mesh.update_faces(mesh.unique_faces())
+    mesh.update_faces(mesh.nondegenerate_faces())
+    mesh.remove_unreferenced_vertices()
+    return mesh
+
+
+def prepare_dataset(
+    raw_dir: Path | str,
+    processed_dir: Path | str,
+    ratio: float = 0.10,
+    normalize: bool = True,
+    num_samples: int = 30000,
+    seed: int = 0,
+) -> None:
+    raw_path = Path(raw_dir)
+    out_root = Path(processed_dir)
+    if not raw_path.exists():
+        raise FileNotFoundError(f"Raw dataset directory not found: {raw_path}")
+
+    categories = sorted(
+        path
+        for path in raw_path.iterdir()
+        if path.is_dir() and not path.name.startswith(".") and any(path.glob("*.off"))
+    )
+    if not categories:
+        raise FileNotFoundError(f"No category folders with .off files found in {raw_path}")
+
+    tasks: list[tuple[str, Path]] = []
+    n_train = n_test = 0
+    for category in categories:
+        files = sorted(category.glob("*.off"), key=_mesh_sort_key)
+        if len(files) < 2:
+            raise ValueError(f"Category {category.name} needs at least 2 meshes, found {len(files)}.")
+        tasks.extend(("train", file) for file in files[:-1])
+        tasks.append(("test", files[-1]))
+        n_train += len(files) - 1
+        n_test += 1
+
+    for split, mesh_path in tqdm(tasks, desc="Preparing meshes"):
+        mesh_dir = out_root / split / mesh_path.stem
+        mesh_dir.mkdir(parents=True, exist_ok=True)
+
+        orig = _load_and_clean(mesh_path)
+        centroid = np.asarray(orig.bounding_box.centroid, dtype=np.float64)
+        max_extent = float(orig.extents.max())
+
+        dec_path = mesh_dir / "dec.ply"
+        dec = decimate_mesh(mesh_path, dec_path, ratio=ratio, normalize=False)
+
+        if normalize:
+            orig.vertices = np.asarray(orig.vertices, dtype=np.float64) - centroid
+            dec.vertices = np.asarray(dec.vertices, dtype=np.float64) - centroid
+            if max_extent > 0:
+                scale = max_extent / 2.0
+                orig.vertices /= scale
+                dec.vertices /= scale
+            dec.export(dec_path)
+
+        orig.export(mesh_dir / "orig.ply")
+
+        points, normals = sample_with_normals(orig, num_samples, seed=seed)
+        np.savez(
+            mesh_dir / "samples.npz",
+            points=np.asarray(points, dtype=np.float32),
+            normals=np.asarray(normals, dtype=np.float32),
+        )
+
+    logger.info("Prepared %d train and %d test meshes in %s", n_train, n_test, out_root)
+
+
 def main() -> None:
-    """CLI wrapper for standalone decimation: python -m src.mesh.operations in.ply out.ply."""
-    parser = argparse.ArgumentParser(description="Decimate a mesh with QEM.")
-    parser.add_argument("input_path", type=Path)
-    parser.add_argument("output_path", type=Path)
+    """CLI wrapper for single-mesh decimation or full dataset preparation."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Decimate a mesh or prepare a raw dataset directory.")
+    parser.add_argument("input_path", type=Path, nargs="?", default=Path("data/raw"))
+    parser.add_argument("output_path", type=Path, nargs="?", default=Path("data/processed"))
     parser.add_argument("--ratio", type=float, default=0.10)
+    parser.add_argument("--num-samples", type=int, default=30000)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-normalize", action="store_true")
     args = parser.parse_args()
 
-    decimate_mesh(
-        args.input_path,
-        args.output_path,
-        ratio=args.ratio,
-        normalize=not args.no_normalize,
-    )
+    if args.input_path.is_dir():
+        prepare_dataset(
+            args.input_path,
+            args.output_path,
+            ratio=args.ratio,
+            normalize=not args.no_normalize,
+            num_samples=args.num_samples,
+            seed=args.seed,
+        )
+    else:
+        decimate_mesh(
+            args.input_path,
+            args.output_path,
+            ratio=args.ratio,
+            normalize=not args.no_normalize,
+        )
 
 
 if __name__ == "__main__":

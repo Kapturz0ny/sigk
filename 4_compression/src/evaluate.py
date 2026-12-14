@@ -29,7 +29,24 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 METHODS = ["decimate mesh", "gnn_ref_tto"]
-COLUMNS = ["vertices", "faces", "ratio", "chamfer", "normal_rmse_deg", "roughness_deg"]
+METHOD_LABELS = {
+    "decimate mesh": "decimate_mesh (QEM 10%)",
+    "gnn_ref_tto": "EdgeNet + RefineNet + TTO",
+}
+METHOD_COLORS = {
+    "decimate mesh": "#4C78A8",
+    "gnn_ref_tto": "#F58518",
+}
+COLUMNS = [
+    "vertices",
+    "faces",
+    "ratio",
+    "chamfer",
+    "normal_mean_deg",
+    "normal_max_deg",
+    "normal_rmse_deg",
+    "roughness_deg",
+]
 GUARD_POINTS = 10000
 
 
@@ -97,32 +114,141 @@ def apply_guard(
 
 
 def save_summary(df: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
-    """Writes mean metrics and the two-panel comparison figure."""
+    """Writes mean metrics, two-panel summary figure, and per-mesh comparison chart."""
     summary = df.groupby("method")[COLUMNS].mean().reindex(METHODS)
     summary.to_csv(out_dir / "summary.csv")
     logger.info("Mean metrics:\n%s", summary.to_string())
 
     fig, axes = plt.subplots(1, 2, figsize=(8, 3.2))
-    axes[0].bar(METHODS, summary["chamfer"])
+    axes[0].bar(METHODS, summary["chamfer"], color=[METHOD_COLORS[m] for m in METHODS])
     axes[0].set_title("Mean Chamfer distance")
     axes[0].set_yscale("log")
-    axes[1].bar(METHODS, summary["normal_rmse_deg"])
+    axes[1].bar(METHODS, summary["normal_rmse_deg"], color=[METHOD_COLORS[m] for m in METHODS])
     axes[1].set_title("Mean normal RMSE [deg]")
     fig.tight_layout()
     fig.savefig(out_dir / "summary.png", dpi=150)
     plt.close(fig)
+
+    shapes = sorted(df["shape"].unique())
+    piv = df.pivot(index="shape", columns="method", values=["chamfer", "normal_rmse_deg", "ratio"]).loc[shapes]
+    x = np.arange(len(shapes))
+    width = 0.38
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
+    specs = [
+        ("chamfer", "Odległość Chamfera (skala log, mniej = lepiej)", True),
+        ("normal_rmse_deg", "Kątowe RMSE normalnych [°] (mniej = lepiej)", False),
+        ("ratio", "Stopień kompresji (budżet ścian)", False),
+    ]
+    for ax, (metric, title, use_log) in zip(axes, specs, strict=True):
+        ax.bar(
+            x - width / 2,
+            piv[metric][METHODS[0]],
+            width,
+            label=METHOD_LABELS[METHODS[0]],
+            color=METHOD_COLORS[METHODS[0]],
+        )
+        ax.bar(
+            x + width / 2,
+            piv[metric][METHODS[1]],
+            width,
+            label=METHOD_LABELS[METHODS[1]],
+            color=METHOD_COLORS[METHODS[1]],
+        )
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks(x)
+        ax.set_xticklabels(shapes, rotation=40, ha="right", fontsize=8)
+        if use_log:
+            ax.set_yscale("log")
+        ax.grid(axis="y", alpha=0.3, linestyle="--")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False, fontsize=10, bbox_to_anchor=(0.5, 1.02))
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(out_dir / "metrics_per_mesh.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
     return summary
 
 
-def save_visuals(records: list[PreparedMesh], mesh_dir: Path, out_dir: Path, limit: int) -> None:
-    """Saves original | decimate mesh | gnn_ref_tto panels for the first ``limit`` meshes."""
-    for record in records[:limit]:
+def save_training_curves(edge_dir: Path, refine_dir: Path, out_dir: Path) -> None:
+    """Plots train/val loss curves from Lightning CSV logs if available."""
+    stages = [
+        ("Etap 1: EdgeNet (ocena zwijania krawędzi)", edge_dir),
+        ("Etap 2: RefineNet (korekta wierzchołków)", refine_dir),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.2))
+    plotted = False
+    for ax, (title, stage_dir) in zip(axes, stages, strict=True):
+        versions = sorted((stage_dir / "logs").glob("version_*/metrics.csv")) if (stage_dir / "logs").exists() else []
+        if not versions:
+            ax.set_title(f"{title}\n(brak logów)")
+            ax.set_axis_off()
+            continue
+        log_df = pd.read_csv(versions[-1])
+        train_ep = log_df.dropna(subset=["train_loss_epoch"])[["epoch", "train_loss_epoch"]]
+        val_ep = log_df.dropna(subset=["val_loss"])[["epoch", "val_loss"]]
+        if not train_ep.empty:
+            ax.plot(train_ep["epoch"], train_ep["train_loss_epoch"], label="train_loss", color="#4C78A8", linewidth=1.8)
+            plotted = True
+        if not val_ep.empty:
+            ax.plot(val_ep["epoch"], val_ep["val_loss"], label="val_loss", color="#F58518", linewidth=1.8)
+            best_idx = val_ep["val_loss"].idxmin()
+            ax.scatter(
+                [float(val_ep.loc[best_idx, "epoch"])],
+                [float(val_ep.loc[best_idx, "val_loss"])],
+                color="#E45756",
+                zorder=5,
+                label=f"best val (ep {int(val_ep.loc[best_idx, 'epoch'])})",
+            )
+            plotted = True
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("Epoka")
+        ax.set_ylabel("Strata (loss)")
+        ax.grid(alpha=0.3, linestyle="--")
+        ax.legend(fontsize=8)
+    if plotted:
+        fig.tight_layout()
+        fig.savefig(out_dir / "training_curves.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def save_visuals(
+    records: list[PreparedMesh],
+    df: pd.DataFrame,
+    mesh_dir: Path,
+    out_dir: Path,
+    limit: int,
+    rows_per_board: int = 5,
+) -> None:
+    """Saves per-mesh panels and multi-row comparison boards for the first ``limit`` meshes."""
+    shown = records[:limit]
+    for record in shown:
         panels = [("original", record.orig_mesh)]
         for method in METHODS:
             path = mesh_dir / f"{record.name}_{method}.ply"
             if path.exists():
-                panels.append((method, trimesh.load(path, force="mesh")))
+                panels.append((method, trimesh.load(path, force="mesh", process=False)))
         save_grid(panels, out_dir / f"vis_{record.name}.png", record.name)
+
+    lookup = df.set_index(["shape", "method"])
+    for board_idx, start in enumerate(range(0, len(shown), rows_per_board), start=1):
+        chunk = shown[start : start + rows_per_board]
+        fig = plt.figure(figsize=(11.5, 3.2 * len(chunk)))
+        for row_idx, record in enumerate(chunk):
+            orig_ax = fig.add_subplot(len(chunk), 3, row_idx * 3 + 1, projection="3d")
+            render(orig_ax, record.orig_mesh, f"{record.name} — oryginał")
+            for col_offset, method in enumerate(METHODS, start=2):
+                path = mesh_dir / f"{record.name}_{method}.ply"
+                if not path.exists():
+                    continue
+                row_m = lookup.loc[(record.name, method)]
+                label = (
+                    f"{METHOD_LABELS[method]}\n"
+                    f"ratio={row_m['ratio']:.2f}× | Ch={row_m['chamfer']:.5f} | RMSE={row_m['normal_rmse_deg']:.1f}°"
+                )
+                ax = fig.add_subplot(len(chunk), 3, row_idx * 3 + col_offset, projection="3d")
+                render(ax, trimesh.load(path, force="mesh", process=False), label)
+        fig.tight_layout()
+        fig.savefig(out_dir / f"vis_board_{board_idx}.png", dpi=140, bbox_inches="tight")
+        plt.close(fig)
 
 
 def main() -> None:
@@ -136,7 +262,7 @@ def main() -> None:
     parser.add_argument("--ref-radius", type=float, default=0.15)
     parser.add_argument("--tto-steps", type=int, default=200)
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--max-plots", type=int, default=5)
+    parser.add_argument("--max-plots", type=int, default=10)
     parser.add_argument("--no-visuals", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     args = parser.parse_args()
@@ -188,6 +314,7 @@ def main() -> None:
         args.out_dir / "comparison.csv", index=False
     )
     save_summary(df, args.out_dir)
+    save_training_curves(args.edge_weights.parent, args.refine_weights.parent, args.out_dir)
 
     values = df.pivot(index="shape", columns="method", values=["chamfer", "normal_rmse_deg"])
     for metric in ["chamfer", "normal_rmse_deg"]:
@@ -195,7 +322,7 @@ def main() -> None:
         logger.info("%s: gnn_ref_tto better than decimate mesh on %d/%d meshes", metric, wins, len(values))
 
     if not args.no_visuals:
-        save_visuals(records, mesh_dir, args.out_dir, args.max_plots)
+        save_visuals(records, df, mesh_dir, args.out_dir, args.max_plots)
     logger.info("Saved metrics, summary, and meshes to %s", args.out_dir)
 
 

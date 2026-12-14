@@ -9,7 +9,7 @@ from scipy.spatial import cKDTree
 
 # Barycentric samples used to compare a face patch with the original surface.
 BARY = np.array([[1 / 3, 1 / 3, 1 / 3], [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6]])
-LAMBDA_NORMAL = 0.01
+LAMBDA_NORMAL = 0.05
 
 
 def face_normals_areas(V: np.ndarray, F: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -382,8 +382,8 @@ def edge_labels(
             continue
 
         patch_points = np.concatenate([face_pts[f] for f in old])
-        if len(patch_points) > 64:
-            patch_points = rng.choice(patch_points, 64, replace=False)
+        if len(patch_points) > 192:
+            patch_points = rng.choice(patch_points, 192, replace=False)
         T0 = V[F[old]]
         tri = F[keep]
         T1 = V[tri].copy()

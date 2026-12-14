@@ -65,15 +65,18 @@ class MeshConv(nn.Module):
 class Backbone(nn.Module):
     """Stack of MeshConv layers operating on mesh vertices and edges."""
 
-    def __init__(self, hidden: int = 64, layers: int = 4, in_dim: int = 13) -> None:
+    def __init__(self, hidden: int = 64, layers: int = 4, in_dim: int = 13, use_abs_pos: bool = False) -> None:
         super().__init__()
-        self.input = nn.Linear(in_dim, hidden)
+        self.use_abs_pos = use_abs_pos
+        feat_dim = in_dim if use_abs_pos else in_dim - 3
+        self.input = nn.Linear(feat_dim, hidden)
         self.convs = nn.ModuleList([MeshConv(hidden) for _ in range(layers)])
 
     def forward(self, X: torch.Tensor, E: torch.Tensor) -> torch.Tensor:
         src = torch.cat([E[:, 0], E[:, 1]])
         dst = torch.cat([E[:, 1], E[:, 0]])
-        x = self.input(X)
+        feats = X if self.use_abs_pos else X[:, 3:]
+        x = self.input(feats)
         for conv in self.convs:
             x = conv(x, X[:, :3], src, dst)
         return x
@@ -82,9 +85,9 @@ class Backbone(nn.Module):
 class EdgeNet(nn.Module):
     """Predicts log error increase for each edge collapse, refining the QEM cost."""
 
-    def __init__(self, hidden: int = 64, layers: int = 4) -> None:
+    def __init__(self, hidden: int = 64, layers: int = 4, in_dim: int = 13, use_abs_pos: bool = False) -> None:
         super().__init__()
-        self.body = Backbone(hidden, layers)
+        self.body = Backbone(hidden, layers, in_dim=in_dim, use_abs_pos=use_abs_pos)
         self.head = mlp(2 * hidden + 5, hidden, 1, zero_last=True)
         self.scale = nn.Parameter(torch.tensor(1.0))
         self.bias = nn.Parameter(torch.tensor(-1.0))
@@ -105,9 +108,9 @@ class EdgeNet(nn.Module):
 class RefineNet(nn.Module):
     """Predicts bounded vertex displacements for a simplified mesh."""
 
-    def __init__(self, hidden: int = 64, layers: int = 4) -> None:
+    def __init__(self, hidden: int = 64, layers: int = 4, in_dim: int = 23, use_abs_pos: bool = False) -> None:
         super().__init__()
-        self.body = Backbone(hidden, layers)
+        self.body = Backbone(hidden, layers, in_dim=in_dim, use_abs_pos=use_abs_pos)
         self.head = mlp(hidden, hidden, 3, zero_last=True)
 
     def forward(self, X: torch.Tensor, E: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
@@ -131,4 +134,8 @@ def augment(X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     X = X.clone()
     X[:, :3] = X[:, :3] @ rotation.T
     X[:, 3:6] = X[:, 3:6] @ rotation.T
+    if X.shape[1] >= 22:
+        X[:, 13:16] = X[:, 13:16] @ rotation.T
+        X[:, 16:19] = X[:, 16:19] @ rotation.T
+        X[:, 19:22] = X[:, 19:22] @ rotation.T
     return X, rotation

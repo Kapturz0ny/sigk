@@ -2,24 +2,25 @@ seed: 0
 
 data:
   processed_dir: "data/processed"
-  val_split: 0.1
+  val_split: 0.15
   num_workers: 0
   labels_per_graph: 3000
-  keeps: [1.0, 0.5, 0.25]
+  keeps: [1.0, 0.5, 0.25, 0.12]
   cache_dir: "data/processed/edge_samples"
 
 model:
   name: "edge_net"
   output_dir: "models/compression"
-  hidden: 64
-  layers: 4
+  hidden: 32
+  layers: 3
 
 training:
   epochs: 60
-  lr: 0.002
-  weight_decay: 0.0001
+  lr: 0.0015
+  weight_decay: 0.001
   early_stopping_patience: 20
+  accumulate_grad_batches: 8
   gradient_clip_val: 1.0
-  precision: "bf16-mixed"
+  precision: "32-true"
   rank_margin: 0.1
   rank_samples: 4096

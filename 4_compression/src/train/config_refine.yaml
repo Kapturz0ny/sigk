@@ -2,7 +2,7 @@ seed: 0
 
 data:
   processed_dir: "data/processed"
-  val_split: 0.1
+  val_split: 0.15
   num_workers: 0
   keeps: [0.06, 0.10, 0.14]
   val_keeps: [0.10]
@@ -13,20 +13,21 @@ data:
 model:
   name: "refine_net"
   output_dir: "models/compression"
-  hidden: 64
-  layers: 4
+  hidden: 48
+  layers: 3
 
 training:
   epochs: 40
-  lr: 0.001
-  weight_decay: 0.0001
+  lr: 0.002
+  weight_decay: 0.0005
   early_stopping_patience: 15
+  accumulate_grad_batches: 4
   gradient_clip_val: 1.0
-  precision: "bf16-mixed"
+  precision: "32-true"
   num_samples: 5000
   knn_chunk: 2048
   lambda_chamfer: 10.0
-  lambda_normal: 0.05
-  lambda_smooth: 0.5
-  lambda_flip: 1.0
-  lambda_crease: 1.0
+  lambda_normal: 0.35
+  lambda_smooth: 0.2
+  lambda_flip: 2.0
+  lambda_crease: 0.5
